@@ -59,6 +59,7 @@ Requirements:
 scripts/dev.sh build          # generate the project and build for the simulator
 scripts/dev.sh run -BDDemo    # run with a sample household (in memory)
 scripts/dev.sh test-core      # budget engine, Plaid client, backups, CSV (swift test)
+scripts/dev.sh test-core --filter CashFlowTests -j 2  # focused pass with two build jobs
 scripts/dev.sh test-coach     # coach prompts, catalog, history trimming (macOS)
 scripts/dev.sh test-ui        # end-to-end journeys in the simulator
 ```
