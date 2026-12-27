@@ -230,6 +230,30 @@ import Testing
 
     // MARK: From the store
 
+    @Test func forecastUsesTheLatestPlanUntilAnExactMonthAndRefreshesAfterEdits() throws {
+        let container = try BetterDollarSchema.container(inMemory: true)
+        let context = container.mainContext
+        let today = day(10, 1)
+        let current = MonthKey(date: today, calendar: calendar)
+        let prior = BudgetPlanner.createBlank(current.previous, in: context)
+        let housing = BudgetPlanner.addGroup(named: "Housing", to: prior, in: context)
+        let rent = BudgetPlanner.addItem(named: "Rent", to: housing, in: context)
+        rent.dueDay = 5
+        rent.plannedCents = 900_00
+        let next = BudgetPlanner.createByCopying(prior, to: current.next, in: context)
+        let nextRent = try #require(next.expenseGroups.first?.sortedItems.first)
+        nextRent.plannedCents = 950_00
+        try context.save()
+
+        func rents() -> [Int] {
+            let snapshot = CashFlowPlanner.snapshot(in: context, today: today, horizonDays: 45, calendar: calendar)
+            return snapshot.forecast.events.filter { $0.name == "Rent" }.map(\.amountCents)
+        }
+        #expect(rents() == [-900_00, -950_00])
+        rent.plannedCents = 910_00
+        #expect(rents() == [-910_00, -950_00])
+    }
+
     @Test func plannerCombinesHistoryBudgetAndChoices() throws {
         let container = try BetterDollarSchema.container(inMemory: true)
         let context = container.mainContext

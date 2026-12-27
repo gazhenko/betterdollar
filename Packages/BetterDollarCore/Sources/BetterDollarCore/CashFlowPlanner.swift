@@ -136,7 +136,11 @@ import SwiftData
         let flows = (try? context.fetch(FetchDescriptor<RecurringFlow>())) ?? []
         let decisions = Dictionary(flows.filter { !$0.isManual }.map { ($0.key, $0) }, uniquingKeysWith: { first, _ in first })
         let current = MonthKey(date: today, calendar: calendar)
-        var planItems = currentPlanItems(in: context, current: current).filter { !$0.isFund && $0.plannedCents > 0 }
+        // Keep these reads local to this snapshot so the next forecast picks up edits.
+        let months = BudgetPlanner.allMonths(in: context)
+        let plan = currentPlan(in: months, current: current)
+        let expenses = (plan?.expenseGroups ?? []).flatMap(\.sortedItems)
+        var planItems = expenses.filter { !$0.isFund && $0.plannedCents > 0 }
         linkByAmount(&patterns, items: &planItems, decisions: decisions)
         var schedules: [CashFlowSchedule] = []
         for pattern in patterns {
@@ -149,7 +153,7 @@ import SwiftData
                 cadence: pattern.cadence, nextDate: pattern.nextDate(calendar: calendar), monthDays: pattern.monthDays,
                 isEstimate: pattern.isVariable && !customAmount, coversSeriesID: covers(decision, pattern)))
         }
-        let planned = plannedBySeries(in: context, current: current)
+        let planned = plannedBySeries(in: plan)
         for flow in flows where flow.isManual && !flow.isIgnored {
             if let schedule = schedule(for: flow, planned: planned, today: today, calendar: calendar) { schedules.append(schedule) }
         }
@@ -222,7 +226,7 @@ import SwiftData
         }
         let homes = chargedTo.compactMapValues { accounts in accounts.max { $0.value < $1.value }?.key }
         var itemCards = homes.compactMapValues { countedIDs.contains($0) ? poolOfCard[$0] : nil }
-        let everydayItems = currentPlanItems(in: context, current: current).filter { !$0.isFund && $0.dueDay == 0 && !covered.contains($0.seriesID) }
+        let everydayItems = expenses.filter { !$0.isFund && $0.dueDay == 0 && !covered.contains($0.seriesID) }
         let homeCounts = Dictionary(grouping: everydayItems.compactMap { homes[$0.seriesID] }) { $0 }.mapValues(\.count)
         var assumed: Set<UUID> = []
         if let top = homeCounts.max(by: { $0.value < $1.value }), top.value * 2 > homeCounts.values.reduce(0, +),
@@ -233,7 +237,7 @@ import SwiftData
             }
         }
         let groupCards = Set(spentOn.values).union(itemCards.values)
-        let planNames = Dictionary(currentPlanItems(in: context, current: current).map { ($0.seriesID, $0.name) }, uniquingKeysWith: { first, _ in first })
+        let planNames = Dictionary(expenses.map { ($0.seriesID, $0.name) }, uniquingKeysWith: { first, _ in first })
         for index in cardInfo.indices {
             let mine = itemCards.filter { $0.value == "card:\(cardInfo[index].id)" }
             cardInfo[index].chargedItemNames = mine.keys.filter { !assumed.contains($0) }.compactMap { planNames[$0] }.sorted()
@@ -255,7 +259,7 @@ import SwiftData
             unassignedCents[pool, default: 0] += unassigned(history)
         }
 
-        let (bills, spending) = budget(in: context, today: today, end: end, current: current, covered: covered, spentOn: spentOn,
+        let (bills, spending) = budget(in: months, today: today, end: end, current: current, covered: covered, spentOn: spentOn,
                                        itemCards: itemCards, unassignedCents: unassignedCents, calendar: calendar)
         for index in cardPayments.indices {
             cardPayments[index].spending = spending[cardPayments[index].id] ?? []
@@ -266,7 +270,6 @@ import SwiftData
                                     savingsCents: savings.reduce(0) { $0 + max(0, balance($1)) })
         let forecast = CashFlowForecast.make(inputs, calendar: calendar)
         let paychecks = schedules.filter(\.isIncome)
-        let plan = currentPlan(in: context, current: current)
         let unseenIncome = (plan?.sortedGroups ?? []).filter(\.isIncome).flatMap(\.sortedItems).filter { item in
             item.plannedCents > 0 && !paychecks.contains { paycheck in
                 paycheck.coversSeriesID == item.seriesID
@@ -286,7 +289,7 @@ import SwiftData
         let proposals = proposals(income: unseenIncome.filter { !claimed.contains($0.seriesID) },
                                   bills: undatedBills.filter { !claimed.contains($0.seriesID) },
                                   cash: cash, today: today, calendar: calendar)
-        let datedBudgetItems = (plan?.expenseGroups ?? []).flatMap(\.sortedItems)
+        let datedBudgetItems = expenses
             .filter { !$0.isFund && $0.plannedCents > 0 && $0.dueDay > 0 && !covered.contains($0.seriesID) }.map(\.name)
         for index in cardInfo.indices {
             cardInfo[index].payments = forecast.events.filter { $0.id.hasPrefix("card:\(cardInfo[index].id)") }
@@ -378,7 +381,11 @@ import SwiftData
 
     /// What this month's plan (or the latest before it) plans for each budget line, income included.
     public static func plannedBySeries(in context: ModelContext, current: MonthKey = .current()) -> [UUID: Int] {
-        let items = (currentPlan(in: context, current: current)?.sortedGroups ?? []).flatMap(\.sortedItems)
+        plannedBySeries(in: currentPlan(in: context, current: current))
+    }
+
+    private static func plannedBySeries(in plan: BudgetMonth?) -> [UUID: Int] {
+        let items = plan?.allItems ?? []
         return Dictionary(items.map { ($0.seriesID, $0.plannedCents) }, uniquingKeysWith: { first, _ in first })
     }
 
@@ -386,9 +393,8 @@ import SwiftData
     /// forecast leaves them out, unless they're spent on a card: groups in `spentOn` and items in `itemCards` build up
     /// on that card, keyed by its payment's ID, and leave checking with its payment.
     /// Months without a plan borrow the latest earlier one. Funds stay in checking until spent, so they're left out.
-    static func budget(in context: ModelContext, today: Date, end: Date, current: MonthKey, covered: Set<UUID>, spentOn: [String: String] = [:],
+    static func budget(in months: [BudgetMonth], today: Date, end: Date, current: MonthKey, covered: Set<UUID>, spentOn: [String: String] = [:],
                        itemCards: [UUID: String] = [:], unassignedCents: [String: Int], calendar: Calendar) -> ([BudgetBill], [String: [EverydaySpending]]) {
-        let months = (try? context.fetch(FetchDescriptor<BudgetMonth>(sortBy: [SortDescriptor(\.key)]))) ?? []
         var bills: [BudgetBill] = []
         var spending: [String: [EverydaySpending]] = [:]
         var key = current
@@ -438,8 +444,11 @@ import SwiftData
 
     /// This month's plan, or the latest one before it.
     public static func currentPlan(in context: ModelContext, current: MonthKey = .current()) -> BudgetMonth? {
-        let months = (try? context.fetch(FetchDescriptor<BudgetMonth>(sortBy: [SortDescriptor(\.key)]))) ?? []
-        return months.last { $0.monthKey <= current } ?? months.first
+        currentPlan(in: BudgetPlanner.allMonths(in: context), current: current)
+    }
+
+    private static func currentPlan(in months: [BudgetMonth], current: MonthKey) -> BudgetMonth? {
+        months.last { $0.monthKey <= current } ?? months.first
     }
 
     public static func currentPlanItems(in context: ModelContext, current: MonthKey = .current()) -> [BudgetItem] {
